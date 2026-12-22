@@ -92,11 +92,28 @@ jobs:
           script: |
             set -eu
             cd /home/laisky/repo/laisky/VPS
-            docker compose -f home-docker-compose.yml pull ramjet
-            docker compose -f home-docker-compose.yml up -d --no-deps --force-recreate ramjet
+            compose() {
+              if [ -x ./scripts/vps-compose ]; then
+                ./scripts/vps-compose home "$@"
+                return
+              fi
+              if [ -f minio/home.env ] || [ -f observability/home-grafana.env ] || [ -f observability/home-legacy-collector.env ] || [ -f ramjet/home-python.env ]; then
+                set -- -- ./scripts/vault-compose-env.py docker compose -f home-docker-compose.yml "$@"
+                for manifest in minio/home.env observability/home-grafana.env observability/home-legacy-collector.env ramjet/home-python.env; do
+                  if [ -f "$manifest" ]; then
+                    set -- "--env-file=$manifest" "$@"
+                  fi
+                done
+                "$HOME/.local/bin/op" run "$@"
+              else
+                docker compose -f home-docker-compose.yml "$@"
+              fi
+            }
+            compose pull ramjet
+            compose up -d --no-deps --force-recreate ramjet
             accepted=false
             for _attempt in $(seq 1 30); do
-              if docker compose -f home-docker-compose.yml exec -T ramjet python /app/scripts/check_container_health.py; then
+              if compose exec -T ramjet python /app/scripts/check_container_health.py; then
                 accepted=true
                 break
               fi

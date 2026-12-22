@@ -37,6 +37,7 @@ jobs:
           python -m unittest discover -s .scripts -p test_fast_ci.py -v
           python -m unittest discover -s .scripts -p test_update_dependencies.py -v
           python -m unittest discover -s .scripts -p test_build_input_policy.py -v
+          python -m unittest discover -s .scripts -p test_settings_environment.py -v
       - name: Changed Python formatting and packaging contracts
         run: |
           base="${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}"

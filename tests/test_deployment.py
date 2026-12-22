@@ -53,7 +53,7 @@ def deployment_script():
     return data["jobs"]["deploy"]["steps"][0]["with"]["script"]
 
 
-def run_deployment(tmp_path, mode, emulate_home=True):
+def run_deployment(tmp_path, mode, emulate_home=True, vault_mode=None):
     """run_deployment emulates only Home's existing path and Compose v2 commands."""
     commands = tmp_path / "bin"
     commands.mkdir()
@@ -69,6 +69,37 @@ def run_deployment(tmp_path, mode, emulate_home=True):
     (home_repo / "home-docker-compose.yml").write_text(
         "services: {ramjet: {image: ppcelery/ramjet:latest}}\n"
     )
+    if vault_mode:
+        scripts = home_repo / "scripts"
+        scripts.mkdir()
+        for directory, name in [
+            ("minio", "home.env"),
+            ("ramjet", "home-python.env"),
+        ]:
+            (home_repo / directory).mkdir()
+            (home_repo / directory / name).write_text(
+                "SYNTHETIC_REF=op://test/item/field\n"
+            )
+        if vault_mode == "launcher":
+            launcher = scripts / "vps-compose"
+            launcher.write_text(
+                '#!/bin/sh\n[ "$1" = home ] || exit 61\nshift\n'
+                'echo launcher >> "$TEST_VAULT_CALLS"\n'
+                'exec docker compose -f home-docker-compose.yml "$@"\n'
+            )
+            launcher.chmod(0o755)
+        else:
+            wrapper = scripts / "vault-compose-env.py"
+            wrapper.write_text('#!/bin/sh\nexec "$@"\n')
+            wrapper.chmod(0o755)
+            op = tmp_path / ".local/bin/op"
+            op.parent.mkdir(parents=True)
+            op.write_text(
+                '#!/bin/sh\n[ "$1" = run ] || exit 62\nshift\n'
+                'while [ "$1" != -- ]; do echo "$1" >> "$TEST_VAULT_CALLS"; shift; done\n'
+                'shift\nexec "$@"\n'
+            )
+            op.chmod(0o755)
     state = tmp_path / "state"
     state.write_text("previous-image-id")
     calls = tmp_path / "calls"
@@ -85,6 +116,8 @@ def run_deployment(tmp_path, mode, emulate_home=True):
         TEST_MODE=mode,
         TEST_STATE=str(state),
         TEST_CALLS=str(calls),
+        TEST_VAULT_CALLS=str(tmp_path / "vault-calls"),
+        HOME=str(tmp_path),
     )
     result = subprocess.run(
         ["sh", "-c", script], env=env, text=True, capture_output=True, timeout=5
@@ -178,3 +211,20 @@ def test_deploy_exhausted_health_is_reported(tmp_path):
     assert state == "latest-image-id"
     assert len([call for call in calls if "exec" in call]) == 30
     assert len([call for call in calls if "up" in call]) == 1
+
+
+@pytest.mark.parametrize("mode", ["launcher", "fallback"])
+def test_deploy_uses_vault_configuration_when_available(tmp_path, mode):
+    """Both old Home and the shared launcher preserve the three Compose operations."""
+    result, state, calls = run_deployment(tmp_path, "healthy", vault_mode=mode)
+    assert result.returncode == 0, result.stderr
+    assert state == "latest-image-id"
+    assert len(calls) == 3
+    vault = (tmp_path / "vault-calls").read_text().splitlines()
+    if mode == "launcher":
+        assert vault == ["launcher"] * 3
+    else:
+        assert (
+            vault
+            == ["--env-file=ramjet/home-python.env", "--env-file=minio/home.env"] * 3
+        )
