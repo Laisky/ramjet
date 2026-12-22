@@ -27,7 +27,7 @@ jobs:
       - name: Install runtime and test dependencies
         run: python -m pip install -r requirements.txt pytest==8.4.2 tomli==2.3.0
       - name: Cache public tokenizer assets before disabling test networking
-        run: python -c 'import tiktoken; tiktoken.get_encoding("gpt2")'
+        run: python -c 'import tiktoken; tiktoken.get_encoding("gpt2"); tiktoken.get_encoding("cl100k_base")'
       - name: Run complete suite with synthetic settings and guarded networking
         run: python -m pytest -q tests
 
@@ -50,7 +50,7 @@ jobs:
             --mount "type=bind,src=$RUNNER_TEMP/ramjet-tokenizer-assets,dst=/tokenizer-assets" \
             -e TIKTOKEN_CACHE_DIR=/tokenizer-assets \
             --entrypoint /app/.venv/bin/python ramjet-acceptance \
-            -c 'import tiktoken; tiktoken.get_encoding("gpt2")'
+            -c 'import tiktoken; tiktoken.get_encoding("gpt2"); tiktoken.get_encoding("cl100k_base")'
       - name: Accept frozen dependencies with synthetic settings and no networking
         run: |
           docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,nosuid,nodev \
