@@ -123,7 +123,7 @@ typing-extensions==4.15.0
 typing-inspection==0.4.2
 tzdata==2025.2
 tzlocal==5.3.1
-ujson==5.13.0
+ujson==6.0.0
 urllib3==2.8.0
 uuid-utils==0.17.1
 xxhash==1.4.4
