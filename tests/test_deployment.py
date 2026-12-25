@@ -153,7 +153,16 @@ def test_deploy_failed_pull_stops_before_recreation(tmp_path):
     assert result.returncode == 17
     assert state == "previous-image-id"
     assert calls == [
-        ["docker", "compose", "--project-directory", ".", "-f", "compose/home.yml", "pull", "ramjet"]
+        [
+            "docker",
+            "compose",
+            "--project-directory",
+            ".",
+            "-f",
+            "compose/home.yml",
+            "pull",
+            "ramjet",
+        ]
     ]
 
 
@@ -171,7 +180,16 @@ def test_deploy_pulls_latest_and_recreates_only_ramjet(tmp_path):
     assert result.returncode == 0, result.stderr
     assert state == "latest-image-id"
     assert calls == [
-        ["docker", "compose", "--project-directory", ".", "-f", "compose/home.yml", "pull", "ramjet"],
+        [
+            "docker",
+            "compose",
+            "--project-directory",
+            ".",
+            "-f",
+            "compose/home.yml",
+            "pull",
+            "ramjet",
+        ],
         [
             "docker",
             "compose",
@@ -231,5 +249,9 @@ def test_deploy_uses_vault_configuration_when_available(tmp_path, mode):
     else:
         assert (
             vault
-            == ["--env-file=configs/home/ramjet-python/credentials.env", "--env-file=configs/home/minio/credentials.env"] * 3
+            == [
+                "--env-file=configs/home/ramjet-python/credentials.env",
+                "--env-file=configs/home/minio/credentials.env",
+            ]
+            * 3
         )
