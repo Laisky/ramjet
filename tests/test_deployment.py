@@ -21,19 +21,19 @@ with Path(os.environ["TEST_CALLS"]).open("a") as f:
 if Path(sys.argv[0]).name == "docker-compose":
     print("Home has Compose v2; legacy docker-compose is unavailable", file=sys.stderr)
     raise SystemExit(127)
-if args[:3] != ["compose", "-f", "home-docker-compose.yml"]:
+if args[:5] != ["compose", "--project-directory", ".", "-f", "compose/home.yml"]:
     print("Unexpected deployment command or compose file", file=sys.stderr)
     raise SystemExit(64)
-if not Path(args[2]).is_file():
+if not Path(args[4]).is_file():
     raise SystemExit(66)
 mode = os.environ["TEST_MODE"]
-if args[3:] == ["pull", "ramjet"]:
+if args[5:] == ["pull", "ramjet"]:
     raise SystemExit(17 if mode == "pull-fail" else 0)
-if args[3:] == ["up", "-d", "--no-deps", "--force-recreate", "ramjet"]:
+if args[5:] == ["up", "-d", "--no-deps", "--force-recreate", "ramjet"]:
     if mode == "compose-fail":
         raise SystemExit(19)
     Path(os.environ["TEST_STATE"]).write_text("latest-image-id")
-elif args[3:] == ["exec", "-T", "ramjet", "python", "/app/scripts/check_container_health.py"]:
+elif args[5:] == ["exec", "-T", "ramjet", "python", "/app/scripts/check_container_health.py"]:
     if mode == "health-fail":
         raise SystemExit(23)
     if mode == "health-retry":
@@ -66,17 +66,18 @@ def run_deployment(tmp_path, mode, emulate_home=True, vault_mode=None):
     pause.chmod(0o755)
     home_repo = tmp_path / HOME_REPO.lstrip("/")
     home_repo.mkdir(parents=True)
-    (home_repo / "home-docker-compose.yml").write_text(
+    (home_repo / "compose").mkdir()
+    (home_repo / "compose/home.yml").write_text(
         "services: {ramjet: {image: ppcelery/ramjet:latest}}\n"
     )
     if vault_mode:
         scripts = home_repo / "scripts"
         scripts.mkdir()
         for directory, name in [
-            ("minio", "home.env"),
-            ("ramjet", "home-python.env"),
+            ("configs/home/minio", "credentials.env"),
+            ("configs/home/ramjet-python", "credentials.env"),
         ]:
-            (home_repo / directory).mkdir()
+            (home_repo / directory).mkdir(parents=True, exist_ok=True)
             (home_repo / directory / name).write_text(
                 "SYNTHETIC_REF=op://test/item/field\n"
             )
@@ -85,7 +86,7 @@ def run_deployment(tmp_path, mode, emulate_home=True, vault_mode=None):
             launcher.write_text(
                 '#!/bin/sh\n[ "$1" = home ] || exit 61\nshift\n'
                 'echo launcher >> "$TEST_VAULT_CALLS"\n'
-                'exec docker compose -f home-docker-compose.yml "$@"\n'
+                'exec docker compose --project-directory . -f compose/home.yml "$@"\n'
             )
             launcher.chmod(0o755)
         else:
@@ -105,7 +106,7 @@ def run_deployment(tmp_path, mode, emulate_home=True, vault_mode=None):
     calls = tmp_path / "calls"
     script = deployment_script()
     if emulate_home:
-        script = script.replace("/home/", str(tmp_path / "home") + "/")
+        script = script.replace(f"cd {HOME_REPO}", f'cd "{home_repo}"')
     else:
         # Bypass only cd so a stale legacy CLI can be reproduced independently.
         script = re.sub(r"(?m)^cd /home/[^\n]+$", f'cd "{home_repo}"', script)
@@ -152,7 +153,7 @@ def test_deploy_failed_pull_stops_before_recreation(tmp_path):
     assert result.returncode == 17
     assert state == "previous-image-id"
     assert calls == [
-        ["docker", "compose", "-f", "home-docker-compose.yml", "pull", "ramjet"]
+        ["docker", "compose", "--project-directory", ".", "-f", "compose/home.yml", "pull", "ramjet"]
     ]
 
 
@@ -170,12 +171,14 @@ def test_deploy_pulls_latest_and_recreates_only_ramjet(tmp_path):
     assert result.returncode == 0, result.stderr
     assert state == "latest-image-id"
     assert calls == [
-        ["docker", "compose", "-f", "home-docker-compose.yml", "pull", "ramjet"],
+        ["docker", "compose", "--project-directory", ".", "-f", "compose/home.yml", "pull", "ramjet"],
         [
             "docker",
             "compose",
+            "--project-directory",
+            ".",
             "-f",
-            "home-docker-compose.yml",
+            "compose/home.yml",
             "up",
             "-d",
             "--no-deps",
@@ -185,8 +188,10 @@ def test_deploy_pulls_latest_and_recreates_only_ramjet(tmp_path):
         [
             "docker",
             "compose",
+            "--project-directory",
+            ".",
             "-f",
-            "home-docker-compose.yml",
+            "compose/home.yml",
             "exec",
             "-T",
             "ramjet",
@@ -226,5 +231,5 @@ def test_deploy_uses_vault_configuration_when_available(tmp_path, mode):
     else:
         assert (
             vault
-            == ["--env-file=ramjet/home-python.env", "--env-file=minio/home.env"] * 3
+            == ["--env-file=configs/home/ramjet-python/credentials.env", "--env-file=configs/home/minio/credentials.env"] * 3
         )

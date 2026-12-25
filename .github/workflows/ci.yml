@@ -97,16 +97,16 @@ jobs:
                 ./scripts/vps-compose home "$@"
                 return
               fi
-              if [ -f minio/home.env ] || [ -f observability/home-grafana.env ] || [ -f observability/home-legacy-collector.env ] || [ -f ramjet/home-python.env ]; then
-                set -- -- ./scripts/vault-compose-env.py docker compose -f home-docker-compose.yml "$@"
-                for manifest in minio/home.env observability/home-grafana.env observability/home-legacy-collector.env ramjet/home-python.env; do
+              if [ -f configs/home/minio/credentials.env ] || [ -f observability/home-grafana.env ] || [ -f observability/home-legacy-collector.env ] || [ -f configs/home/ramjet-python/credentials.env ]; then
+                set -- -- ./scripts/vault-compose-env.py docker compose --project-directory . -f compose/home.yml "$@"
+                for manifest in configs/home/minio/credentials.env observability/home-grafana.env observability/home-legacy-collector.env configs/home/ramjet-python/credentials.env; do
                   if [ -f "$manifest" ]; then
                     set -- "--env-file=$manifest" "$@"
                   fi
                 done
                 "$HOME/.local/bin/op" run "$@"
               else
-                docker compose -f home-docker-compose.yml "$@"
+                docker compose --project-directory . -f compose/home.yml "$@"
               fi
             }
             compose pull ramjet

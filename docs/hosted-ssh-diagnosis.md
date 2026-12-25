@@ -30,9 +30,9 @@ unchanged.
 The verified commands, executed in `/home/laisky/repo/laisky/VPS`, were:
 
 ```sh
-docker compose -f home-docker-compose.yml pull ramjet
-docker compose -f home-docker-compose.yml up -d --no-deps --force-recreate --pull never ramjet
-docker compose -f home-docker-compose.yml exec -T ramjet python /app/scripts/check_container_health.py
+docker compose --project-directory . -f compose/home.yml pull ramjet
+docker compose --project-directory . -f compose/home.yml up -d --no-deps --force-recreate --pull never ramjet
+docker compose --project-directory . -f compose/home.yml exec -T ramjet python /app/scripts/check_container_health.py
 ```
 
 The image and rollback image were verified before recreation. The final
