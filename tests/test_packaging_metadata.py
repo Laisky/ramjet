@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+
 try:  # pragma: no cover - fallback only used on Python 3.10.
     import tomllib  # type: ignore[attr-defined]
 except ModuleNotFoundError:  # pragma: no cover
@@ -63,24 +66,85 @@ def test_dockerfile_copies_license_before_pdm_install() -> None:
     ), "COPY LICENSE must come before the pdm install RUN layer"
 
 
-def test_requirements_match_frozen_lock() -> None:
-    """test_requirements_match_frozen_lock rejects exports that bypass production pins."""
-    project_root = Path(__file__).resolve().parents[1]
-    with (project_root / "pdm.lock").open("rb") as fp:
-        lock = tomllib.load(fp)
-    locked = {
-        package["name"].lower().replace("_", "-").replace(".", "-"): package["version"]
-        for package in lock["package"]
-        if "default" in package.get("groups", [])
-    }
-    exported = {}
-    for raw_line in (project_root / "requirements.txt").read_text().splitlines():
+def _locked_requirements(packages):
+    """Canonicalize package names while retaining all production extras and versions."""
+    requirements = {}
+    for package in packages:
+        if "default" not in package.get("groups", []):
+            continue
+        key = (canonicalize_name(package["name"]), package["version"])
+        requirements.setdefault(key, set()).update(
+            canonicalize_name(extra) for extra in package.get("extras", [])
+        )
+    return requirements
+
+
+def _exported_requirements(lines):
+    """A PDM export combines the base requirement and selected extras into one pin."""
+    requirements = {}
+    for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        requirement = line.split(";", 1)[0].strip()
-        name, version = requirement.split("==", 1)
-        exported[name.lower().replace("_", "-").replace(".", "-")] = version
+        requirement = Requirement(line)
+        specifiers = list(requirement.specifier)
+        assert (
+            requirement.url is None
+            and len(specifiers) == 1
+            and specifiers[0].operator == "=="
+            and "*" not in specifiers[0].version
+        ), "production requirements must use exact version pins"
+        key = (canonicalize_name(requirement.name), specifiers[0].version)
+        requirements.setdefault(key, set()).update(
+            canonicalize_name(extra) for extra in requirement.extras
+        )
+    return requirements
+
+
+def test_requirements_match_frozen_lock() -> None:
+    """Reject exports that bypass production pins or omit required extras."""
+    project_root = Path(__file__).resolve().parents[1]
+    with (project_root / "pdm.lock").open("rb") as fp:
+        lock = tomllib.load(fp)
+    locked = _locked_requirements(lock["package"])
+    exported = _exported_requirements(
+        (project_root / "requirements.txt").read_text().splitlines()
+    )
     assert (
         exported == locked
     ), "requirements.txt must be regenerated from production pdm.lock"
+
+
+def test_frozen_lock_preserves_extras_and_exact_versions():
+    packages = [
+        {"name": "example_transport", "version": "1.0", "groups": ["default"]},
+        {
+            "name": "example_transport",
+            "version": "1.0",
+            "groups": ["default"],
+            "extras": ["client_support"],
+        },
+        {"name": "not_prod", "version": "2.0", "groups": ["test"]},
+    ]
+    expected = _locked_requirements(packages)
+    assert expected == _exported_requirements(
+        ["example-transport[client-support]==1.0; python_version >= '3.10'"]
+    )
+    assert expected != _exported_requirements(["example-transport==1.0"])
+    assert expected != _exported_requirements(
+        ["example-transport[client-support]==2.0"]
+    )
+    assert expected != _exported_requirements(
+        ["example-transport[client-support,unexpected]==1.0"]
+    )
+    for invalid in (
+        "example-transport>=1.0",
+        "example-transport==1.*",
+        "example-transport @ https://example.invalid/archive.whl",
+    ):
+        try:
+            _exported_requirements([invalid])
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("non-exact production requirement accepted")
