@@ -61,7 +61,7 @@ for name, value in {
     setattr(prd, name, value)
 sys.modules[prd.__name__] = prd
 
-# Keep imports from creating the production background logging dispatcher.
+# Use an independent logger to isolate offline fixtures from production console output.
 log_module = types.ModuleType("ramjet.utils.log")
 log_module.logger = logging.getLogger("ramjet.offline-tests")
 sys.modules[log_module.__name__] = log_module
