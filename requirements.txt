@@ -39,6 +39,7 @@ faiss-cpu==1.11.0.post1
 flake8==7.3.0
 frozenlist==1.8.0
 future==0.18.3
+googleapis-common-protos==1.76.0
 graphql-core==3.2.7
 greenlet==3.2.4; platform_machine == "win32" or platform_machine == "WIN32" or platform_machine == "AMD64" or platform_machine == "amd64" or platform_machine == "x86_64" or platform_machine == "ppc64le" or platform_machine == "aarch64"
 h11==0.16.0
@@ -73,6 +74,14 @@ numpy==2.2.6
 oauthlib==3.3.1
 openai==2.26.0
 openapi-schema-pydantic==1.2.4
+opentelemetry-api==1.46.2
+opentelemetry-exporter-http-transport[requests]==0.67b2
+opentelemetry-exporter-otlp-common==0.67b2
+opentelemetry-exporter-otlp-proto-common==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2
+opentelemetry-proto==1.46.2
+opentelemetry-sdk==1.46.2
+opentelemetry-semantic-conventions==0.67b2
 orjson==3.11.6; platform_python_implementation != "PyPy"
 packaging==25.0
 pathspec==1.1.1
@@ -82,6 +91,7 @@ pendulum==3.1.0
 pillow==12.3.0
 platformdirs==4.5.0
 propcache==0.4.1
+protobuf==7.37.1
 pycodestyle==2.14.0
 pycparser==2.23; implementation_name != "PyPy"
 pycryptodome==3.23.0
