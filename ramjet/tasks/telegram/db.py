@@ -1,10 +1,7 @@
-import pymongo
-
 from ramjet.settings import prd
+from ramjet.settings.mongo import create_mongo_client
 
 
 def get_db():
-    mongo = pymongo.MongoClient(
-        f"mongodb://{prd.MONGO_ADMIN_USER}:{prd.MONGO_ADMIN_PASSWD}@{prd.MONGO_HOST}:{prd.MONGO_PORT}",
-    )
+    mongo = create_mongo_client(prd, admin=True)
     return mongo["telegram"]

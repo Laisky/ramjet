@@ -4,6 +4,7 @@ import pathlib
 from aiohttp import web
 from kipp.options import opt
 from ramjet import settings
+from ramjet.settings.mongo import require_mongo_config
 from ramjet.utils import logger
 
 _tasks = getattr(opt, "tasks", None)
@@ -56,6 +57,11 @@ def setup_tasks(app):
 
             if not isinstance(taskcfg, dict):
                 raise ValueError("settings.INSTALL_TASKS syntax error")
+
+            # Mongo tasks must fail before import/route registration or any
+            # client/network setup when their optional configuration is absent.
+            if taskcfg["task"] in ("twitter", "telegram"):
+                require_mongo_config(settings, admin=taskcfg["task"] == "telegram")
 
             m = importlib.import_module(f".{taskcfg['task']}", "ramjet.tasks")
             handler = getattr(m, taskcfg.get("http_handle", "bind_handle"), None)

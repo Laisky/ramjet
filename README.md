@@ -155,8 +155,11 @@ default configuration mode is still file. For a vault-managed deployment set
 RAMJET_CONFIG_MODE=env and supply RAMJET_SETTINGS_JSON (a JSON object) plus
 RAMJET_VALUE_<SETTING> variables for individual settings. The variables override
 the document; strings are taken literally and integers, lists and objects use
-JSON. The complete existing production setting contract is validated before
-startup. Unknown keys, duplicate JSON keys, missing settings and malformed
+JSON. Required settings are validated before startup. The seven MONGO_*
+settings form an optional group: omit all of them for a deployment using only
+non-Mongo tasks, or provide the complete group when enabling Mongo-backed
+Twitter or Telegram tasks. Partial groups are rejected; these tasks fail
+closed without a configured connection (never an implicit localhost client). Unknown keys, duplicate JSON keys, missing settings and malformed
 typed values fail without using the private file or printing values. In
 particular the UserPermission defaults are provided as USER_PERMISSION_DEFAULTS
 and OPENAI_AZURE_DEPLOYMENTS maps names to two-string lists (deployment and
