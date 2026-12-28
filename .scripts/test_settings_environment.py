@@ -101,6 +101,86 @@ assert settings.OPERATOR_API_TOKEN == ""
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_environment_without_unused_mongo_credentials(self):
+        values = {
+            key: value for key, value in FIXTURE.items() if not key.startswith("MONGO_")
+        }
+        result = self.run_settings(
+            """
+from ramjet import settings
+from ramjet.settings import prd
+assert settings.SECRET_KEY == "fixture-SECRET_KEY"
+assert prd.MONGO_HOST == prd.MONGO_USER == prd.MONGO_PASSWD == ""
+assert prd.MONGO_ADMIN_USER == prd.MONGO_ADMIN_PASSWD == ""
+assert prd.MONGO_DB == "" and prd.MONGO_PORT == 0
+""",
+            values,
+            legacy='MONGO_HOST = "legacy-must-not-load"\n',
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_incomplete_mongo_group_fails_without_echoing_values(self):
+        values = {**FIXTURE, "MONGO_PASSWD": "synthetic-sensitive-marker"}
+        del values["MONGO_ADMIN_USER"]
+        result = self.run_settings("from ramjet import settings", values)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "Incomplete Ramjet Mongo settings: MONGO_ADMIN_USER", result.stderr
+        )
+        self.assertNotIn("synthetic-sensitive-marker", result.stdout + result.stderr)
+
+    def test_mongo_group_can_be_supplied_entirely_via_fields(self):
+        values = {
+            key: value for key, value in FIXTURE.items() if not key.startswith("MONGO_")
+        }
+        extra = {
+            "RAMJET_VALUE_"
+            + key: value if isinstance(value, str) else json.dumps(value)
+            for key, value in FIXTURE.items()
+            if key.startswith("MONGO_")
+        }
+        result = self.run_settings(
+            """
+from ramjet.settings import prd
+assert prd.MONGO_HOST == "fixture-MONGO_HOST"
+assert prd.MONGO_PORT == 3
+assert prd.MONGO_ADMIN_PASSWD == "fixture-MONGO_ADMIN_PASSWD"
+""",
+            values,
+            extra=extra,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_mongo_uri_only_uses_explicit_fields_and_masks_errors(self):
+        result = self.run_settings(
+            """
+from types import SimpleNamespace
+from urllib.parse import urlsplit, unquote_plus
+from ramjet.settings.mongo import mongo_uri
+source = SimpleNamespace(MONGO_HOST="::1", MONGO_PORT=27017, MONGO_DB="twitter",
+ MONGO_USER="synthetic:@user", MONGO_PASSWD="synthetic:/?#%+ pass",
+ MONGO_ADMIN_USER="admin", MONGO_ADMIN_PASSWD="synthetic-admin")
+ordinary = urlsplit(mongo_uri(source))
+assert ordinary.hostname == "::1" and ordinary.port == 27017 and ordinary.path == "/twitter"
+assert unquote_plus(ordinary.username) == source.MONGO_USER
+assert unquote_plus(ordinary.password) == source.MONGO_PASSWD
+admin = urlsplit(mongo_uri(source, admin=True))
+assert admin.path == "" and admin.username == "admin"
+for key, value in [("MONGO_PORT", 0), ("MONGO_HOST", ""), ("MONGO_PASSWD", ""), ("MONGO_DB", None)]:
+ old = getattr(source,key)
+ setattr(source,key,value)
+ try:
+    mongo_uri(source)
+ except ValueError as exc:
+    assert str(exc) == "Mongo configuration required for selected task"
+ else:
+    raise AssertionError("invalid Mongo config was accepted")
+ setattr(source,key,old)
+""",
+            FIXTURE,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_file_mode_retains_legacy_import_and_precedence(self):
         result = self.run_settings(
             """

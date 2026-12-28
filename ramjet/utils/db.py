@@ -1,14 +1,12 @@
-import pymongo
 from aiographql.client import GraphQLClient
 
-from ramjet.settings import MONGO_DB, MONGO_HOST, MONGO_PASSWD, MONGO_PORT, MONGO_USER
+from ramjet import settings
+from ramjet.settings.mongo import create_mongo_client
 
 
 # only support twitter
 def get_db():
-    return pymongo.MongoClient(
-        f"mongodb://{MONGO_USER}:{MONGO_PASSWD}@{MONGO_HOST}:{MONGO_PORT}/{MONGO_DB}"
-    )
+    return create_mongo_client(settings)
 
 
 # deprecated: use get_db instead
