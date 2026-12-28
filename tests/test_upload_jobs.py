@@ -226,6 +226,49 @@ class UploadJobTests(unittest.IsolatedAsyncioTestCase):
             self.assert_process_capacity_available()
         self.assertEqual(len(self.env["uploaded_jobs"]), 0)
 
+    async def test_background_job_records_exact_terminal_outcome_after_release(self):
+        from ramjet import telemetry
+
+        seen = []
+        key = getattr(telemetry, "TELEMETRY_KEY", object())
+
+        def begin():
+            def complete(outcome):
+                # A failing or slow instrumentation must not retain an upload slot.
+                self.assert_process_capacity_available()
+                seen.append(outcome)
+
+            return complete
+
+        self.view.request.app = {key: NS(start_upload_job=begin)}
+        for outcome in ("success", "failure", "cancelled"):
+            self.assertEqual(await self.post(), {"status": "ok"})
+            future = self.scheduler.jobs[-1]
+            if outcome == "success":
+                future.set_result([])
+            elif outcome == "failure":
+                future.set_exception(RuntimeError("synthetic-private-worker-error"))
+            else:
+                future.cancel()
+        self.assertEqual(seen, ["success", "failure", "cancelled"])
+        self.scheduler.fail = True
+        self.assertIn("error", await self.post())
+        self.assertEqual(seen, ["success", "failure", "cancelled"])
+        self.assert_process_capacity_available()
+
+    async def test_failed_telemetry_cannot_change_upload_or_release(self):
+        from ramjet.telemetry import TELEMETRY_KEY
+
+        def crash(_outcome=None):
+            raise RuntimeError("synthetic-private-observer-error")
+
+        for runtime in (NS(start_upload_job=crash), NS(start_upload_job=lambda: crash)):
+            self.view.request.app = {TELEMETRY_KEY: runtime}
+            self.assertEqual(await self.post(), {"status": "ok"})
+            self.scheduler.jobs[-1].set_result([])
+            self.assert_process_capacity_available()
+        self.assertEqual(len(self.env["uploaded_jobs"]), 0)
+
     async def test_submission_and_form_failures_release_capacity(self):
         """Admission is rolled back when no background worker was submitted."""
         self.scheduler.fail = True

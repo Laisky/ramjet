@@ -927,6 +927,9 @@ class UploadedFiles(aiohttp.web.View):
                     file.content_type,
                     file.headers,
                 )
+            from ramjet.telemetry import begin_upload_completion
+
+            complete_telemetry = begin_upload_completion(self.request)
             future = thread_executor.submit(
                 partial(self.process_file, user=user, data=data)
             )
@@ -935,11 +938,16 @@ class UploadedFiles(aiohttp.web.View):
 
             def finished(job):
                 """Observe worker failures and release the existing permit exactly once."""
+                outcome = "cancelled" if job.cancelled() else "success"
                 try:
                     if not job.cancelled():
                         job.result()
                 except Exception:
+                    outcome = "failure"
                     logger.warning("background upload processing failed")
+                except BaseException:
+                    outcome = "failure"
+                    raise
                 finally:
                     with uploaded_jobs_lock:
                         uploaded_jobs.discard(job)
@@ -947,6 +955,13 @@ class UploadedFiles(aiohttp.web.View):
                         owned_file.close()
                     sema.release()
                     uploaded_job_slots.release()
+                    if complete_telemetry is not None:
+                        try:
+                            complete_telemetry(outcome)
+                        except Exception:
+                            logger.warning(
+                                "application telemetry job completion failed"
+                            )
 
             future.add_done_callback(finished)
             submitted = True
