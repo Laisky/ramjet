@@ -302,9 +302,11 @@ class NativeTelemetryTests(unittest.IsolatedAsyncioTestCase):
             runtime = configure_telemetry(VALUES)
             self.assertIsNotNone(runtime)
             app = web.Application(middlewares=[runtime.middleware])
+            completions = []
 
             async def item(request):
                 await request.read()
+                completions.extend(runtime.start_upload_job() for _ in range(3))
                 return web.Response(text="synthetic-private-response")
 
             async def failure(request):
@@ -329,6 +331,13 @@ class NativeTelemetryTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(response.status, 200)
                 self.assertEqual(await response.text(), "synthetic-private-response")
+                # Complete on a worker thread after the initiating HTTP response;
+                # repeat one completion to prove exactly-once outcome recording.
+                for complete, outcome in zip(
+                    completions, ("success", "failure", "cancelled")
+                ):
+                    await asyncio.to_thread(complete, outcome)
+                await asyncio.to_thread(completions[0], "success")
                 response = await client.get("/failure", headers=headers)
                 self.assertEqual(response.status, 502)
                 await response.read()
@@ -374,11 +383,40 @@ class NativeTelemetryTests(unittest.IsolatedAsyncioTestCase):
             for span in scope.spans
         ]
         self.assertEqual(
-            {span.name for span in spans}, {"POST /items/{item_id}", "GET /failure"}
+            {span.name for span in spans},
+            {"POST /items/{item_id}", "GET /failure", "gptchat.upload"},
+        )
+        request_span = next(
+            span for span in spans if span.name == "POST /items/{item_id}"
+        )
+        jobs = [span for span in spans if span.name == "gptchat.upload"]
+        self.assertEqual(len(jobs), 3)
+        self.assertEqual(
+            {
+                next(
+                    a.value.string_value
+                    for a in span.attributes
+                    if a.key == "job.outcome"
+                )
+                for span in jobs
+            },
+            {"success", "failure", "cancelled"},
         )
         for span in spans:
             self.assertEqual(span.trace_id.hex(), "11111111111111111111111111111111")
-            self.assertEqual(span.parent_span_id.hex(), "2222222222222222")
+            if span in jobs:
+                self.assertEqual(span.parent_span_id, request_span.span_id)
+                self.assertEqual(
+                    {a.key for a in span.attributes}, {"job.name", "job.outcome"}
+                )
+                outcome = next(
+                    a.value.string_value
+                    for a in span.attributes
+                    if a.key == "job.outcome"
+                )
+                self.assertEqual(span.status.code, 2 if outcome == "failure" else 0)
+            else:
+                self.assertEqual(span.parent_span_id.hex(), "2222222222222222")
             self.assertEqual(span.trace_state, "")
             self.assertEqual(len(span.events), 0)
         records = [
@@ -388,16 +426,16 @@ class NativeTelemetryTests(unittest.IsolatedAsyncioTestCase):
             for scope in rs.scope_logs
             for record in scope.log_records
         ]
-        self.assertEqual(len(records), 2)
+        self.assertEqual(len(records), 5)
         self.assertEqual(
             {(r.trace_id, r.span_id) for r in records},
             {(s.trace_id, s.span_id) for s in spans},
         )
-        self.assertTrue(
-            all(
-                record.body.string_value == "http.request.completed"
-                for record in records
-            )
+        self.assertEqual(
+            sum(r.body.string_value == "http.request.completed" for r in records), 2
+        )
+        self.assertEqual(
+            sum(r.body.string_value == "background.job.completed" for r in records), 3
         )
         metrics = [
             metric
@@ -406,6 +444,31 @@ class NativeTelemetryTests(unittest.IsolatedAsyncioTestCase):
             for scope in rs.scope_metrics
             for metric in scope.metrics
         ]
+        job_duration = [
+            metric
+            for metric in metrics
+            if metric.name == "ramjet.background.job.duration"
+        ]
+        self.assertTrue(job_duration)
+        points = job_duration[-1].histogram.data_points
+        self.assertEqual(sum(point.count for point in points), 3)
+        self.assertEqual(
+            {
+                next(
+                    a.value.string_value
+                    for a in point.attributes
+                    if a.key == "job.outcome"
+                )
+                for point in points
+            },
+            {"success", "failure", "cancelled"},
+        )
+        self.assertTrue(
+            all(
+                {a.key for a in point.attributes} == {"job.name", "job.outcome"}
+                for point in points
+            )
+        )
         duration = [
             metric
             for metric in metrics

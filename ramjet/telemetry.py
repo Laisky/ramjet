@@ -1,4 +1,4 @@
-"""Privacy-bounded, optional HTTP request telemetry for the Python service."""
+"""Privacy-bounded, optional HTTP request and background job telemetry for the Python service."""
 
 import asyncio
 import logging
@@ -45,6 +45,9 @@ _METHODS = frozenset(
     ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE")
 )
 _DURATION = "http.server.request.duration"
+_JOB_DURATION = "ramjet.background.job.duration"
+_JOB_ATTRS = {"job.name", "job.outcome"}
+_JOB_OUTCOMES = frozenset(("success", "failure", "cancelled"))
 _ATTRS = {
     "http.request.method",
     "http.route",
@@ -126,6 +129,9 @@ class RequestTelemetry:
         self.tracer = tracer_provider.get_tracer(_SCOPE)
         self.duration = meter_provider.get_meter(_SCOPE).create_histogram(
             _DURATION, unit="s"
+        )
+        self.job_duration = meter_provider.get_meter(_SCOPE).create_histogram(
+            _JOB_DURATION, unit="s"
         )
         self.logger = logger_provider.get_logger(_SCOPE)
         self.event_budget = OperationalEventBudget()
@@ -212,6 +218,56 @@ class RequestTelemetry:
                         self._record_failure_logged = True
                         _LOG.warning("application telemetry record failed")
 
+    def start_upload_job(self):
+        """Capture only trace context and timing at submission, never job arguments."""
+        parent = trace.set_span_in_context(trace.get_current_span(), context.Context())
+        started = time.monotonic()
+        started_ns = time.time_ns()
+        lock = threading.Lock()
+        completed = False
+
+        def finish(outcome):
+            nonlocal completed
+            with lock:
+                if completed or outcome not in _JOB_OUTCOMES:
+                    return
+                completed = True
+            attrs = {"job.name": "gptchat.upload", "job.outcome": outcome}
+            elapsed = max(0.0, time.monotonic() - started)
+            try:
+                self.job_duration.record(elapsed, attrs)
+                with self.tracer.start_as_current_span(
+                    "gptchat.upload",
+                    context=parent,
+                    kind=trace.SpanKind.INTERNAL,
+                    attributes=attrs,
+                    start_time=started_ns,
+                    record_exception=False,
+                    set_status_on_exception=False,
+                ) as span:
+                    failed = outcome == "failure"
+                    if failed:
+                        span.set_status(trace.Status(trace.StatusCode.ERROR))
+                    if (
+                        failed or span.get_span_context().trace_flags.sampled
+                    ) and self.event_budget.admit():
+                        self.logger.emit(
+                            timestamp=time.time_ns(),
+                            context=context.get_current(),
+                            severity_number=(
+                                SeverityNumber.ERROR if failed else SeverityNumber.INFO
+                            ),
+                            body="background.job.completed",
+                            event_name="background.job.completed",
+                            attributes={**attrs, "job.duration": elapsed},
+                        )
+            except Exception:
+                if not self._record_failure_logged:
+                    self._record_failure_logged = True
+                    _LOG.warning("application telemetry record failed")
+
+        return finish
+
     def close(self, timeout=8.0):
         """Drain the independent providers concurrently within the existing exit boundary."""
         with self._close_lock:
@@ -225,6 +281,20 @@ class RequestTelemetry:
                     timeout,
                 )
             return self._close_result
+
+
+TELEMETRY_KEY = web.AppKey("ramjet.telemetry", RequestTelemetry)
+
+
+def begin_upload_completion(request):
+    """Optional per-app callback; telemetry cannot interfere with upload admission."""
+    try:
+        app = getattr(request, "app", None)
+        runtime = app.get(TELEMETRY_KEY) if app is not None else None
+        return runtime.start_upload_job() if runtime is not None else None
+    except Exception:
+        _LOG.warning("application telemetry job setup failed")
+        return None
 
 
 def _bounded_shutdown(callbacks, timeout=8.0):
@@ -328,7 +398,30 @@ def configure_telemetry(values=None):
         meter_provider = MeterProvider(
             resource=resource,
             metric_readers=[metric_reader],
-            views=[view],
+            views=[
+                view,
+                View(
+                    instrument_name=_JOB_DURATION,
+                    attribute_keys=_JOB_ATTRS,
+                    aggregation_cardinality_limit=16,
+                    aggregation=ExplicitBucketHistogramAggregation(
+                        boundaries=[
+                            0.1,
+                            0.25,
+                            0.5,
+                            1,
+                            2.5,
+                            5,
+                            10,
+                            30,
+                            60,
+                            120,
+                            300,
+                            900,
+                        ]
+                    ),
+                ),
+            ],
             shutdown_on_exit=False,
         )
         cleanup.append(lambda: meter_provider.shutdown(timeout_millis=5000))

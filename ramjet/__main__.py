@@ -70,13 +70,15 @@ def main():
             logger.setLevel(logging.INFO)
 
         from ramjet.tasks import setup_tasks
-        from ramjet.telemetry import configure_telemetry
+        from ramjet.telemetry import configure_telemetry, TELEMETRY_KEY
 
         telemetry = configure_telemetry()
         app = web.Application(
             client_max_size=100 * 1024**2,  # 100 MiB
             middlewares=[telemetry.middleware] if telemetry is not None else [],
         )
+        if telemetry is not None:
+            app[TELEMETRY_KEY] = telemetry
         app.router.add_get("/health", health)
         setup_tasks(app)
         setup_template(app)
