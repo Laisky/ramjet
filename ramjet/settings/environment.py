@@ -14,14 +14,13 @@ _STRING_FIELDS = (
     "OPENAI_S3_EMBEDDINGS_PREFIX OPENAI_S3_CHUNK_CACHE_PREFIX OPENAI_S3_CHUNK_CACHE_IMAGES "
     "TWITTER_CALLBACK_URL TWITTER_BEARER_TOKEN TWITTER_CONSUMER_KEY TWITTER_CONSUMER_SECRET "
     "TWITTER_ACCESS_TOKEN TWITTER_ACCESS_TOKEN_SECRET TWITTER_IMAGE_DIR TWITTER_CLIENT_ID "
-    "TWITTER_CLIENT_SECRET MONGO_HOST MONGO_DB MONGO_USER MONGO_PASSWD MONGO_ADMIN_USER "
-    "MONGO_ADMIN_PASSWD SECRET_KEY AWS_ACCESS_KEY AWS_SECRET_KEY TENCENT_CLOUD_SECRET_ID "
+    "TWITTER_CLIENT_SECRET SECRET_KEY AWS_ACCESS_KEY AWS_SECRET_KEY TENCENT_CLOUD_SECRET_ID "
     "TENCENT_CLOUD_SECRET_KEY TENCENT_CLOUD_UID TENCENT_CLOUD_REGION TENCENT_CLOUD_SIGNATURE "
     "TENCENT_CLOUD_WATERMARK_BUCKET_URL"
 ).split()
 _INT_FIELDS = (
     "PORT REDIS_PORT REDIS_DB N_THREAD_WORKER N_PROCESS_WORKER "
-    "OPENAI_EMBEDDING_FILE_SIZE_LIMIT MONGO_PORT"
+    "OPENAI_EMBEDDING_FILE_SIZE_LIMIT"
 ).split()
 _REQUIRED = {
     **dict.fromkeys(_STRING_FIELDS, str),
@@ -31,7 +30,18 @@ _REQUIRED = {
     "OPENAI_AZURE_DEPLOYMENTS": dict,
     "USER_PERMISSION_DEFAULTS": dict,
 }
+# Mongo credentials are a complete optional task-specific group. The active
+# Home GPTChat task does not connect to Mongo; keep the historic attributes
+# available with inert defaults when the entire group is intentionally absent.
+_MONGO_FIELDS = {
+    **dict.fromkeys(
+        "MONGO_HOST MONGO_DB MONGO_USER MONGO_PASSWD MONGO_ADMIN_USER MONGO_ADMIN_PASSWD".split(),
+        str,
+    ),
+    "MONGO_PORT": int,
+}
 _OPTIONAL = {
+    **_MONGO_FIELDS,
     **dict.fromkeys(
         "MAIL_HOST MAIL_USERNAME MAIL_PASSWD MAIL_FROM_ADDR MAIL_TO_ADDRS "
         "OPERATOR_API_TOKEN SESSION_SECRET_KEY URL_PREFIX LOG_NAME LOG_DIR LOG_PATH "
@@ -77,6 +87,14 @@ def _typed_values(environ):
             key = aliases[env_key]
             raw = environ[env_key]
             values[key] = raw if _SCHEMA[key] is str else _parse_json(raw, env_key)
+    mongo_fields = _MONGO_FIELDS.keys() & values.keys()
+    if mongo_fields and mongo_fields != _MONGO_FIELDS.keys():
+        missing_mongo = _MONGO_FIELDS.keys() - mongo_fields
+        raise ValueError(
+            f"Incomplete Ramjet Mongo settings: {', '.join(sorted(missing_mongo))}"
+        )
+    if not mongo_fields:
+        values.update({key: kind() for key, kind in _MONGO_FIELDS.items()})
     missing = _REQUIRED.keys() - values.keys()
     if missing:
         raise ValueError(f"Missing Ramjet settings: {', '.join(sorted(missing))}")

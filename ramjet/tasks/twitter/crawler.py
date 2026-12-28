@@ -23,6 +23,8 @@ from ramjet.settings import (
     TWITTER_IMAGE_DIR,
 )
 from ramjet.utils import get_db
+from ramjet import settings
+from ramjet.settings.mongo import require_mongo_config
 from tweepy import API, OAuthHandler
 
 from .base import (
@@ -39,6 +41,8 @@ lock = RLock()
 
 
 def bind_task():
+    require_mongo_config(settings)
+
     def run():
         later = 60
         ioloop.call_later(later, run)
@@ -79,6 +83,7 @@ class TwitterAPI:
     __s3cli = None
 
     def __init__(self):
+        require_mongo_config(settings)
         self.__s3cli = connect_s3(
             S3_SERVER,
             S3_REGION,

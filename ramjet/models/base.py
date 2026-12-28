@@ -6,9 +6,11 @@ from functools import wraps
 
 from asyncio_extras import async_contextmanager
 import aiomysql
+
 # import motor
 # import motor.motor_asyncio
 import pymongo
+from ramjet.settings.mongo import validate_connection
 from kipp.options import opt
 
 from ramjet.libs import classproperty
@@ -41,13 +43,13 @@ class BaseMySQLModel(MySQLdbExceptionHandler):
             return cls
 
         cls._db_pool = await aiomysql.create_pool(
-            host=opt.DATABASES[cls._db_name]['HOST'],
-            port=opt.DATABASES[cls._db_name].get('PORT', None),
-            user=opt.DATABASES[cls._db_name]['USER'],
-            password=opt.DATABASES[cls._db_name]['PASSWORD'],
-            db=opt.DATABASES[cls._db_name]['NAME'],
+            host=opt.DATABASES[cls._db_name]["HOST"],
+            port=opt.DATABASES[cls._db_name].get("PORT", None),
+            user=opt.DATABASES[cls._db_name]["USER"],
+            password=opt.DATABASES[cls._db_name]["PASSWORD"],
+            db=opt.DATABASES[cls._db_name]["NAME"],
             cursorclass=aiomysql.cursors.SSCursor,
-            charset='utf8mb4'
+            charset="utf8mb4",
         )
         return cls
 
@@ -88,27 +90,24 @@ class BaseMongoModel(object):
         if cls._CONNECTION:
             return cls
 
-        if cls._db_alias == 'movoto':
-            args = {
-                'host': opt.MONGODB['HOST'],
-                'port': opt.MONGODB['PORT'],
-            }
-            auth_args= {
-                'name': opt.MONGODB['USER'],
-                'password': opt.MONGODB['PASSWORD'],
-            }
-            cls._db_name = opt.MONGODB['NAME']
-        else:
-            args = {
-                'host': opt.MONGODBS[cls._db_alias]['HOST'],
-                'port': opt.MONGODBS[cls._db_alias]['PORT'],
-            }
-            auth_args = {
-                'name': opt.MONGODBS[cls._db_alias]['USER'],
-                'password': opt.MONGODBS[cls._db_alias]['PASSWORD'],
-            }
-            cls._db_name = opt.MONGODBS[cls._db_alias]['NAME']
-
+        try:
+            config = (
+                opt.MONGODB
+                if cls._db_alias == "movoto"
+                else opt.MONGODBS[cls._db_alias]
+            )
+            host, port, user, password, database = validate_connection(
+                config["HOST"],
+                config["PORT"],
+                config["USER"],
+                config["PASSWORD"],
+                config["NAME"] or "",
+            )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise ValueError("Mongo configuration required for legacy model") from None
+        args = {"host": host, "port": port}
+        auth_args = {"name": user, "password": password}
+        cls._db_name = database
         # cls._CONNECTION = motor.motor_asyncio.AsyncIOMotorClient(**args)
         cls._MONGO_CONNECTION = pymongo.MongoClient(**args)
         await cls.auth(auth_args)
@@ -144,32 +143,32 @@ class BaseMongoModel(object):
 
     @classmethod
     def get_conn(cls):
-        assert getattr(cls, '_CONNECTION'), '_CONNECTION not defined!'
+        assert getattr(cls, "_CONNECTION"), "_CONNECTION not defined!"
         return cls._CONNECTION
 
     @classmethod
     def get_mongo_conn(cls):
-        assert getattr(cls, '_MONGO_CONNECTION'), '_MONGO_CONNECTION not defined!'
+        assert getattr(cls, "_MONGO_CONNECTION"), "_MONGO_CONNECTION not defined!"
         return cls._MONGO_CONNECTION
 
     @classmethod
     def get_db(cls):
-        assert hasattr(cls, '_db_name'), '_db_alias not defined!'
+        assert hasattr(cls, "_db_name"), "_db_alias not defined!"
         return cls._CONNECTION[cls._db_name]
 
     @classmethod
     def get_collection(cls):
-        assert hasattr(cls, '_collection'), '_collection not defined!'
+        assert hasattr(cls, "_collection"), "_collection not defined!"
         return cls.get_db()[cls._collection]
 
     @classmethod
     def get_mongo_db(cls):
-        assert hasattr(cls, '_db_name'), '_db_alias not defined!'
+        assert hasattr(cls, "_db_name"), "_db_alias not defined!"
         return cls._MONGO_CONNECTION[cls._db_name]
 
     @classmethod
     def get_mongo_collection(cls):
-        assert hasattr(cls, '_collection'), '_collection not defined!'
+        assert hasattr(cls, "_collection"), "_collection not defined!"
         return cls.get_db()[cls._collection]
 
     @classmethod
