@@ -1,9 +1,8 @@
-"""Exercise the actual deploy shell against the verified Home layout and CLI."""
+"""Exercise actual scoped immutable Home deployment, with synthetic CLI/state only."""
 
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 
@@ -12,105 +11,130 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME_REPO = "/home/laisky/repo/laisky/VPS"
+IMAGE = "ppcelery/ramjet:1234567@sha256:" + "a" * 64
+ROLLBACK = "ppcelery/ramjet@sha256:" + "b" * 64
+STATE_OLD = "previous-image-id"
+STATE_NEW = "release-image-id"
+SETTINGS = {"synthetic": "dollar$value"}
 FAKE = r"""#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, stat
 from pathlib import Path
+import yaml
 args = sys.argv[1:]
-with Path(os.environ["TEST_CALLS"]).open("a") as f:
-    f.write(json.dumps([Path(sys.argv[0]).name, *args]) + "\n")
-if Path(sys.argv[0]).name == "docker-compose":
-    print("Home has Compose v2; legacy docker-compose is unavailable", file=sys.stderr)
-    raise SystemExit(127)
-if args[:5] != ["compose", "--project-directory", ".", "-f", "compose/home.yml"]:
-    print("Unexpected deployment command or compose file", file=sys.stderr)
-    raise SystemExit(64)
-if not Path(args[4]).is_file():
-    raise SystemExit(66)
-mode = os.environ["TEST_MODE"]
-if args[5:] == ["pull", "ramjet"]:
-    raise SystemExit(17 if mode == "pull-fail" else 0)
-if args[5:] == ["up", "-d", "--no-deps", "--force-recreate", "ramjet"]:
-    if mode == "compose-fail":
-        raise SystemExit(19)
-    Path(os.environ["TEST_STATE"]).write_text("latest-image-id")
-elif args[5:] == ["exec", "-T", "ramjet", "python", "/app/scripts/check_container_health.py"]:
-    if mode == "health-fail":
-        raise SystemExit(23)
-    if mode == "health-retry":
-        attempts = Path(os.environ["TEST_STATE"] + "-health")
-        count = int(attempts.read_text()) if attempts.exists() else 0
-        attempts.write_text(str(count + 1))
-        if count == 0:
-            raise SystemExit(23)
-else:
-    raise SystemExit(64)
+name = Path(sys.argv[0]).name
+calls = Path(os.environ['TEST_CALLS'])
+state = Path(os.environ['TEST_STATE'])
+mode = os.environ['TEST_MODE']
+old, new = 'previous-image-id', 'release-image-id'
+image, rollback = os.environ['TEST_IMAGE'], os.environ['TEST_ROLLBACK']
+settings = os.environ['VPS_RESOLVED_RAMJET_PYTHON_SETTINGS_JSON']
+with calls.open('a') as f: f.write(json.dumps([name, *args]) + '\n')
+if name == 'docker-compose': raise SystemExit(127)
+def target():
+    return {'Name':'/vps-ramjet-1','Id':'ramjet-id','Image':state.read_text(),
+      'State':{'Running':True,'StartedAt':'synthetic-start'},'RestartCount':0,
+      'Config':{'Labels':{'com.docker.compose.project':'vps','com.docker.compose.service':'ramjet'},
+        'Env':['RAMJET_SETTINGS_JSON='+settings,'EXISTING=value'], 'Cmd':['python','-m','ramjet']},
+      'NetworkSettings':{'Networks':{'vps_default':{}}},
+      'HostConfig':{'PortBindings':{'8000/tcp':[]},'RestartPolicy':{'Name':'unless-stopped'},'LogConfig':{'Type':'json-file'}},
+      'Mounts':[{'Source':'/state','Destination':'/app/state','RW':True}]}
+def sibling():
+    return {'Name':'/vps-sibling-1','Id':'sibling-id','Image':'sibling-image',
+      'State':{'StartedAt':'sibling-start'},'RestartCount':0}
+if args == ['ps','-aq']: print('ramjet-id sibling-id'); raise SystemExit(0)
+if args[:1] == ['inspect']:
+    if args[1:] == ['vps-ramjet-1']: print(json.dumps([target()])); raise SystemExit(0)
+    if args[1:] == ['ramjet-id','sibling-id']: print(json.dumps([target(),sibling()])); raise SystemExit(0)
+if args[:2] == ['image','inspect']:
+    ref=args[2]
+    if ref in (old,rollback): print(json.dumps([{'Id':old,'RepoDigests':[rollback]}])); raise SystemExit(0)
+    if ref==image: print(json.dumps([{'Id':new,'RepoDigests':[image]}])); raise SystemExit(0)
+if args == ['exec','vps-ramjet-1','python','/app/scripts/check_container_health.py']:
+    if state.read_text()==new:
+        if mode=='health-fail': raise SystemExit(23)
+        if mode=='health-retry':
+            attempts=Path(str(state)+'-health');count=int(attempts.read_text()) if attempts.exists() else 0;attempts.write_text(str(count+1))
+            if count==0: raise SystemExit(23)
+    raise SystemExit(0)
+assert args[:4]==['compose','-p','vps','--project-directory']
+assert Path(args[4])==Path.cwd() and args[5:8]==['--env-file','/dev/null','-f']
+config=Path(args[8]);assert stat.S_IMODE(config.stat().st_mode)==0o600
+model=yaml.safe_load(config.read_text());assert set(model)=={'services'} and set(model['services'])=={'ramjet'}
+service=model['services']['ramjet'];ref=service['image'];assert ref in (image,rollback)
+assert service['env_file']==['./configs/home/ramjet-python/runtime.env']
+ops=args[9:]
+if ops==['config','--format','json']:
+    print(json.dumps({'services':{'ramjet':{'environment':{'RAMJET_SETTINGS_JSON':settings.replace('$','$$'),'EXISTING':'value'}}},'networks':{'default':{'name':'vps_default'}}}));raise SystemExit(0)
+if ops==['pull','ramjet']:
+    assert ref==image
+    raise SystemExit(17 if mode=='pull-fail' else 0)
+if ops==['up','-d','--no-deps','--force-recreate','--pull','never','--no-build','ramjet']:
+    if ref==image and mode=='compose-fail': raise SystemExit(19)
+    state.write_text(new if ref==image else old);raise SystemExit(0)
+raise SystemExit(64)
 """
 
 
 def deployment_script():
-    """deployment_script loads the shell that the release workflow executes."""
     data = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     return data["jobs"]["deploy"]["steps"][0]["with"]["script"]
 
 
-def run_deployment(tmp_path, mode, emulate_home=True, vault_mode=None):
-    """run_deployment emulates only Home's existing path and Compose v2 commands."""
+def run_deployment(tmp_path, mode, *, valid_image=True, valid_model=True):
     commands = tmp_path / "bin"
     commands.mkdir()
     for name in ("docker", "docker-compose"):
         file = commands / name
-        file.write_text(FAKE)
+        file.write_text(
+            FAKE.replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1)
+        )
         file.chmod(0o755)
-    pause = commands / "sleep"
-    pause.write_text("#!/bin/sh\nexit 0\n")
-    pause.chmod(0o755)
+    # A Python interpreter wrapper replaces only retry sleep, not the workflow.
+    python = commands / "python3"
+    python.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" -c \'import sys,time; time.sleep=lambda _:None; sys.argv=sys.argv[1:]; exec(compile(sys.stdin.read(),"<deploy>","exec"))\' "$@"\n'
+    )
+    python.chmod(0o755)
     home_repo = tmp_path / HOME_REPO.lstrip("/")
     home_repo.mkdir(parents=True)
     (home_repo / "compose").mkdir()
-    (home_repo / "compose/home.yml").write_text(
-        "services: {ramjet: {image: ppcelery/ramjet:latest}}\n"
+    runtime = (
+        "./configs/home/ramjet-python/runtime.env" if valid_model else "./unrelated.env"
     )
-    if vault_mode:
-        scripts = home_repo / "scripts"
-        scripts.mkdir()
-        for directory, name in [
-            ("configs/home/minio", "credentials.env"),
-            ("configs/home/ramjet-python", "credentials.env"),
-        ]:
-            (home_repo / directory).mkdir(parents=True, exist_ok=True)
-            (home_repo / directory / name).write_text(
-                "SYNTHETIC_REF=op://test/item/field\n"
-            )
-        if vault_mode == "launcher":
-            launcher = scripts / "vps-compose"
-            launcher.write_text(
-                '#!/bin/sh\n[ "$1" = home ] || exit 61\nshift\n'
-                'echo launcher >> "$TEST_VAULT_CALLS"\n'
-                'exec docker compose --project-directory . -f compose/home.yml "$@"\n'
-            )
-            launcher.chmod(0o755)
-        else:
-            wrapper = scripts / "vault-compose-env.py"
-            wrapper.write_text('#!/bin/sh\nexec "$@"\n')
-            wrapper.chmod(0o755)
-            op = tmp_path / ".local/bin/op"
-            op.parent.mkdir(parents=True)
-            op.write_text(
-                '#!/bin/sh\n[ "$1" = run ] || exit 62\nshift\n'
-                'while [ "$1" != -- ]; do echo "$1" >> "$TEST_VAULT_CALLS"; shift; done\n'
-                'shift\nexec "$@"\n'
-            )
-            op.chmod(0o755)
+    (home_repo / "compose/home.yml").write_text(
+        yaml.safe_dump(
+            {
+                "services": {
+                    "ramjet": {
+                        "image": "ppcelery/ramjet:latest",
+                        "env_file": [runtime],
+                        "volumes": ["/state:/app/state"],
+                    },
+                    "sibling": {"env_file": ["./unrelated.env"]},
+                }
+            }
+        )
+    )
+    scripts = home_repo / "scripts"
+    scripts.mkdir()
+    wrapper = scripts / "vault-compose-env.py"
+    wrapper.write_text('#!/bin/sh\nexec "$@"\n')
+    wrapper.chmod(0o755)
+    op = tmp_path / ".local/bin/op"
+    op.parent.mkdir(parents=True)
+    op.write_text(
+        '#!/bin/sh\n[ "$1" = run ] && [ "$2" = --env-file=configs/home/ramjet-python/credentials.env ] && [ "$3" = -- ] || exit 62\n'
+        'printf "%s\\n" "$2" >> "$TEST_VAULT_CALLS"\nshift 3\nexec "$@"\n'
+    )
+    op.chmod(0o755)
     state = tmp_path / "state"
-    state.write_text("previous-image-id")
+    state.write_text(STATE_OLD)
     calls = tmp_path / "calls"
-    script = deployment_script()
-    if emulate_home:
-        script = script.replace(f"cd {HOME_REPO}", f'cd "{home_repo}"')
-    else:
-        # Bypass only cd so a stale legacy CLI can be reproduced independently.
-        script = re.sub(r"(?m)^cd /home/[^\n]+$", f'cd "{home_repo}"', script)
-    script = re.sub(r"\$\{\{[^}]+\}\}", "unused-build-output", script)
+    script = deployment_script().replace(f"cd {HOME_REPO}", f'cd "{home_repo}"')
+    script = script.replace(
+        "${{ needs.build_hash.outputs.image }}",
+        IMAGE.split("@", 1)[0] if valid_image else "ppcelery/ramjet:latest",
+    ).replace("${{ needs.build_hash.outputs.digest }}", IMAGE.split("@", 1)[1])
     env = dict(
         os.environ,
         PATH=str(commands) + ":" + str(Path(sys.executable).parent) + ":/usr/bin:/bin",
@@ -118,140 +142,100 @@ def run_deployment(tmp_path, mode, emulate_home=True, vault_mode=None):
         TEST_STATE=str(state),
         TEST_CALLS=str(calls),
         TEST_VAULT_CALLS=str(tmp_path / "vault-calls"),
+        TEST_IMAGE=IMAGE,
+        TEST_ROLLBACK=ROLLBACK,
         HOME=str(tmp_path),
+        VPS_RESOLVED_RAMJET_PYTHON_SETTINGS_JSON=json.dumps(SETTINGS),
     )
     result = subprocess.run(
-        ["sh", "-c", script], env=env, text=True, capture_output=True, timeout=5
+        ["sh", "-c", script], env=env, text=True, capture_output=True, timeout=15
     )
     recorded = (
         [json.loads(line) for line in calls.read_text().splitlines()]
         if calls.exists()
         else []
     )
+    assert (tmp_path / "vault-calls").read_text().splitlines() == [
+        "--env-file=configs/home/ramjet-python/credentials.env"
+    ]
     return result, state.read_text(), recorded
 
 
+def compose_operations(calls):
+    return [c[10:] for c in calls if c[:2] == ["docker", "compose"]]
+
+
 def test_deploy_uses_existing_home_layout(tmp_path):
-    """test_deploy_uses_existing_home_layout rejects the removed Ubuntu/BJ path."""
     result, state, calls = run_deployment(tmp_path, "healthy")
     assert result.returncode == 0, result.stderr
-    assert state == "latest-image-id"
-    assert len(calls) == 3
+    assert state == STATE_NEW and len(compose_operations(calls)) == 3
 
 
 def test_deploy_uses_available_compose_v2(tmp_path):
-    """test_deploy_uses_available_compose_v2 rejects the unavailable legacy CLI."""
-    result, state, calls = run_deployment(tmp_path, "healthy", emulate_home=False)
+    result, state, calls = run_deployment(tmp_path, "healthy")
     assert result.returncode == 0, result.stderr
-    assert state == "latest-image-id"
-    assert all(call[:2] == ["docker", "compose"] for call in calls)
+    assert state == STATE_NEW and all(c[0] == "docker" for c in calls)
 
 
 def test_deploy_failed_pull_stops_before_recreation(tmp_path):
-    """test_deploy_failed_pull_stops_before_recreation preserves the old service."""
     result, state, calls = run_deployment(tmp_path, "pull-fail")
-    assert result.returncode == 17
-    assert state == "previous-image-id"
-    assert calls == [
-        [
-            "docker",
-            "compose",
-            "--project-directory",
-            ".",
-            "-f",
-            "compose/home.yml",
-            "pull",
-            "ramjet",
-        ]
+    assert result.returncode != 0 and state == STATE_OLD
+    assert compose_operations(calls) == [
+        ["config", "--format", "json"],
+        ["pull", "ramjet"],
     ]
 
 
 def test_deploy_recreate_failure_is_reported(tmp_path):
-    """test_deploy_recreate_failure_is_reported keeps a failed recreation visible."""
     result, state, calls = run_deployment(tmp_path, "compose-fail")
-    assert result.returncode == 19
-    assert state == "previous-image-id"
-    assert len(calls) == 2
+    assert result.returncode != 0 and state == STATE_OLD
+    assert "prior runtime restored" in result.stderr
+    assert len([c for c in compose_operations(calls) if c[0] == "up"]) == 2
 
 
-def test_deploy_pulls_latest_and_recreates_only_ramjet(tmp_path):
-    """test_deploy_pulls_latest_and_recreates_only_ramjet protects sibling services."""
+def test_deploy_pulls_immutable_and_recreates_only_ramjet(tmp_path):
     result, state, calls = run_deployment(tmp_path, "healthy")
     assert result.returncode == 0, result.stderr
-    assert state == "latest-image-id"
-    assert calls == [
+    assert state == STATE_NEW
+    assert compose_operations(calls) == [
+        ["config", "--format", "json"],
+        ["pull", "ramjet"],
         [
-            "docker",
-            "compose",
-            "--project-directory",
-            ".",
-            "-f",
-            "compose/home.yml",
-            "pull",
-            "ramjet",
-        ],
-        [
-            "docker",
-            "compose",
-            "--project-directory",
-            ".",
-            "-f",
-            "compose/home.yml",
             "up",
             "-d",
             "--no-deps",
             "--force-recreate",
+            "--pull",
+            "never",
+            "--no-build",
             "ramjet",
-        ],
-        [
-            "docker",
-            "compose",
-            "--project-directory",
-            ".",
-            "-f",
-            "compose/home.yml",
-            "exec",
-            "-T",
-            "ramjet",
-            "python",
-            "/app/scripts/check_container_health.py",
         ],
     ]
+    assert ["docker", "image", "inspect", IMAGE] in calls
 
 
 def test_deploy_retries_health_until_accepted(tmp_path):
-    """test_deploy_retries_health_until_accepted allows a brief startup delay."""
     result, state, calls = run_deployment(tmp_path, "health-retry")
     assert result.returncode == 0, result.stderr
-    assert state == "latest-image-id"
-    assert len([call for call in calls if "exec" in call]) == 2
+    assert state == STATE_NEW
+    assert len([c for c in calls if c[:2] == ["docker", "exec"]]) == 3
 
 
-def test_deploy_exhausted_health_is_reported(tmp_path):
-    """test_deploy_exhausted_health_is_reported bounds retries and fails the job."""
+def test_deploy_exhausted_health_restores_exact_prior(tmp_path):
     result, state, calls = run_deployment(tmp_path, "health-fail")
-    assert result.returncode != 0
-    assert state == "latest-image-id"
-    assert len([call for call in calls if "exec" in call]) == 30
-    assert len([call for call in calls if "up" in call]) == 1
+    assert result.returncode != 0 and state == STATE_OLD
+    assert "prior runtime restored" in result.stderr
+    assert len([c for c in calls if c[:2] == ["docker", "exec"]]) == 32
+    assert len([c for c in compose_operations(calls) if c[0] == "up"]) == 2
+    assert ["docker", "image", "inspect", ROLLBACK] in calls
 
 
-@pytest.mark.parametrize("mode", ["launcher", "fallback"])
-def test_deploy_uses_vault_configuration_when_available(tmp_path, mode):
-    """Both old Home and the shared launcher preserve the three Compose operations."""
-    result, state, calls = run_deployment(tmp_path, "healthy", vault_mode=mode)
-    assert result.returncode == 0, result.stderr
-    assert state == "latest-image-id"
-    assert len(calls) == 3
-    vault = (tmp_path / "vault-calls").read_text().splitlines()
-    if mode == "launcher":
-        assert vault == ["launcher"] * 3
-    else:
-        assert (
-            vault
-            == [
-                "--env-file=configs/home/ramjet-python/credentials.env",
-                "--env-file=configs/home/minio/credentials.env",
-            ]
-            * 3
-        )
+@pytest.mark.parametrize("valid_image,valid_model", [(False, True), (True, False)])
+def test_deploy_refuses_unsafe_image_or_target_model(
+    tmp_path, valid_image, valid_model
+):
+    result, state, calls = run_deployment(
+        tmp_path, "healthy", valid_image=valid_image, valid_model=valid_model
+    )
+    assert result.returncode != 0 and state == STATE_OLD
+    assert not compose_operations(calls)
