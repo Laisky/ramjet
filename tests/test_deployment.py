@@ -80,7 +80,15 @@ def deployment_script():
     return data["jobs"]["deploy"]["steps"][0]["with"]["script"]
 
 
-def run_deployment(tmp_path, mode, *, valid_image=True, valid_model=True):
+def run_deployment(
+    tmp_path,
+    mode,
+    *,
+    valid_image=True,
+    valid_model=True,
+    masked_image_output=False,
+    valid_digest=True,
+):
     commands = tmp_path / "bin"
     commands.mkdir()
     for name in ("docker", "docker-compose"):
@@ -131,10 +139,23 @@ def run_deployment(tmp_path, mode, *, valid_image=True, valid_model=True):
     state.write_text(STATE_OLD)
     calls = tmp_path / "calls"
     script = deployment_script().replace(f"cd {HOME_REPO}", f'cd "{home_repo}"')
-    script = script.replace(
-        "${{ needs.build_hash.outputs.image }}",
-        IMAGE.split("@", 1)[0] if valid_image else "ppcelery/ramjet:latest",
-    ).replace("${{ needs.build_hash.outputs.digest }}", IMAGE.split("@", 1)[1])
+    script = (
+        script.replace(
+            "${{ needs.build_hash.outputs.image }}",
+            (
+                ""
+                if masked_image_output
+                else (
+                    IMAGE.split("@", 1)[0] if valid_image else "ppcelery/ramjet:latest"
+                )
+            ),
+        )
+        .replace(
+            "${{ needs.build_hash.outputs.digest }}",
+            IMAGE.split("@", 1)[1] if valid_digest else "",
+        )
+        .replace("${{ github.sha }}", "1234567" + "a" * 33 if valid_image else "latest")
+    )
     env = dict(
         os.environ,
         PATH=str(commands) + ":" + str(Path(sys.executable).parent) + ":/usr/bin:/bin",
@@ -239,3 +260,17 @@ def test_deploy_refuses_unsafe_image_or_target_model(
     )
     assert result.returncode != 0 and state == STATE_OLD
     assert not compose_operations(calls)
+
+
+def test_masked_build_image_output_does_not_block_exact_release(tmp_path):
+    result, state, calls = run_deployment(tmp_path, "healthy", masked_image_output=True)
+    assert result.returncode == 0, result.stderr
+    assert state == STATE_NEW
+    assert ["docker", "image", "inspect", IMAGE] in calls
+
+
+def test_missing_build_digest_still_fails_before_recreation(tmp_path):
+    result, state, calls = run_deployment(tmp_path, "healthy", valid_digest=False)
+    assert result.returncode != 0
+    assert "Invalid immutable Ramjet release image" in result.stderr
+    assert state == STATE_OLD and not calls
