@@ -81,6 +81,9 @@ jobs:
   deploy:
       runs-on: ubuntu-latest
       needs: [build_latest, build_hash]
+      concurrency:
+        group: deploy-home-ramjet
+        cancel-in-progress: false
       steps:
       - name: executing remote ssh commands using password
         uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262 # v1.0.3
@@ -92,36 +95,144 @@ jobs:
           script: |
             set -eu
             cd /home/laisky/repo/laisky/VPS
-            compose() {
-              if [ -x ./scripts/vps-compose ]; then
-                ./scripts/vps-compose home "$@"
-                return
-              fi
-              if [ -f configs/home/minio/credentials.env ] || [ -f observability/home-grafana.env ] || [ -f observability/home-legacy-collector.env ] || [ -f configs/home/ramjet-python/credentials.env ]; then
-                set -- -- ./scripts/vault-compose-env.py docker compose --project-directory . -f compose/home.yml "$@"
-                for manifest in configs/home/minio/credentials.env observability/home-grafana.env observability/home-legacy-collector.env configs/home/ramjet-python/credentials.env; do
-                  if [ -f "$manifest" ]; then
-                    set -- "--env-file=$manifest" "$@"
-                  fi
-                done
-                "$HOME/.local/bin/op" run "$@"
-              else
-                docker compose --project-directory . -f compose/home.yml "$@"
-              fi
-            }
-            compose pull ramjet
-            compose up -d --no-deps --force-recreate ramjet
-            accepted=false
-            for _attempt in $(seq 1 30); do
-              if compose exec -T ramjet python /app/scripts/check_container_health.py; then
-                accepted=true
-                break
-              fi
-              sleep 2
-            done
-            test "$accepted" = true
-            echo "Ramjet latest image and service health accepted."
+            image='${{ needs.build_hash.outputs.image }}@${{ needs.build_hash.outputs.digest }}'
+            "$HOME/.local/bin/op" run --env-file=configs/home/ramjet-python/credentials.env -- ./scripts/vault-compose-env.py python3 - "$image" <<'PY'
+            import json
+            import os
+            from pathlib import Path
+            import re
+            import subprocess
+            import sys
+            import tempfile
+            import time
 
+            import yaml
+
+            root = Path.cwd().resolve()
+            image = sys.argv[1]
+            if not re.fullmatch(r"ppcelery/ramjet:[0-9a-f]{7}@sha256:[0-9a-f]{64}", image):
+                raise SystemExit("Invalid immutable Ramjet release image")
+
+            def run(*args, required=True):
+                result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if required and result.returncode:
+                    raise RuntimeError("Ramjet deployment command failed")
+                return result
+
+            def require(condition):
+                if not condition:
+                    raise RuntimeError("Ramjet deployment invariant failed")
+
+            def inspect(container):
+                return json.loads(run("docker", "inspect", container).stdout)[0]
+
+            def siblings():
+                ids = run("docker", "ps", "-aq").stdout.decode().split()
+                if not ids:
+                    raise RuntimeError("Missing deployment containers")
+                records = json.loads(run("docker", "inspect", *ids).stdout)
+                return {
+                    item["Name"]: (item["Id"], item["Image"], item["State"]["StartedAt"], item["RestartCount"])
+                    for item in records if item["Name"] != "/vps-ramjet-1"
+                }
+
+            def target_model():
+                # Read only public Compose YAML. Never resolve unrelated env_file entries.
+                document = yaml.safe_load((root / "compose/home.yml").read_text())
+                service = document["services"]["ramjet"]
+                if (
+                    service.get("image") != "ppcelery/ramjet:latest"
+                    or service.get("env_file") != ["./configs/home/ramjet-python/runtime.env"]
+                    or set(service) - {"image", "restart", "deploy", "ports", "logging", "volumes", "env_file", "command"}
+                    or document.get("networks", {}).get("default")
+                    or document.get("include")
+                    or any(not isinstance(mount, str) or not mount.startswith("/") for mount in service.get("volumes", []))
+                ):
+                    raise RuntimeError("Ramjet target model changed; requalify scoped deployment")
+                return service
+
+            def health():
+                for _ in range(30):
+                    if run("docker", "exec", "vps-ramjet-1", "python", "/app/scripts/check_container_health.py", required=False).returncode == 0:
+                        return True
+                    time.sleep(2)
+                return False
+
+            def env(item):
+                return dict(value.split("=", 1) for value in item["Config"]["Env"])
+
+            old = inspect("vps-ramjet-1")
+            prior = siblings()
+            labels = old["Config"]["Labels"]
+            require(labels["com.docker.compose.project"] == "vps")
+            require(labels["com.docker.compose.service"] == "ramjet")
+            require(old["State"]["Running"] and old["RestartCount"] == 0)
+            old_environment = env(old)
+            # Compare exact protected source value to the live configuration, not
+            # Compose's re-escaped config display. No credential is printed.
+            expected_settings = json.loads(os.environ["VPS_RESOLVED_RAMJET_PYTHON_SETTINGS_JSON"])
+            require(json.loads(old_environment["RAMJET_SETTINGS_JSON"]) == expected_settings)
+            old_image = json.loads(run("docker", "image", "inspect", old["Image"]).stdout)[0]
+            rollback = next((ref for ref in old_image.get("RepoDigests", []) if re.fullmatch(r"ppcelery/ramjet@sha256:[0-9a-f]{64}", ref)), None)
+            if not rollback or json.loads(run("docker", "image", "inspect", rollback).stdout)[0]["Id"] != old["Image"]:
+                raise RuntimeError("Missing exact local rollback image")
+            require(health())
+
+            with tempfile.TemporaryDirectory(prefix="ramjet-deploy-") as directory:
+                template = Path(directory) / "compose.yml"
+                model = target_model()
+                def compose(*args, required=True):
+                    return run("docker", "compose", "-p", "vps", "--project-directory", str(root), "--env-file", "/dev/null", "-f", str(template), *args, required=required)
+
+                def select(ref):
+                    template.write_text(yaml.safe_dump({"services": {"ramjet": {**model, "image": ref}}}))
+                    template.chmod(0o600)
+                    resolved = json.loads(compose("config", "--format", "json").stdout)
+                    require(set(resolved["services"]) == {"ramjet"})
+                    require(set(resolved["networks"]) == {"default"})
+                    require(resolved["networks"]["default"]["name"] == "vps_default")
+                    # Compose config doubles dollar signs in its serialized output.
+                    runtime = {key: value.replace("$$", "$") for key, value in resolved["services"]["ramjet"]["environment"].items()}
+                    require(json.loads(runtime.pop("RAMJET_SETTINGS_JSON")) == expected_settings)
+                    require(all(old_environment.get(key) == value for key, value in runtime.items()))
+                    return runtime
+
+                def accepted(expected_image):
+                    current = inspect("vps-ramjet-1")
+                    return (
+                        current["Image"] == expected_image
+                        and current["State"]["Running"] and current["RestartCount"] == 0
+                        and json.loads(env(current)["RAMJET_SETTINGS_JSON"]) == expected_settings
+                        and all(env(current).get(key) == value for key, value in runtime.items())
+                        and current["Config"]["Cmd"] == old["Config"]["Cmd"]
+                        and set(current["NetworkSettings"]["Networks"]) == set(old["NetworkSettings"]["Networks"])
+                        and current["Config"]["Labels"]["com.docker.compose.project"] == "vps"
+                        and current["Config"]["Labels"]["com.docker.compose.service"] == "ramjet"
+                        and current["HostConfig"]["PortBindings"] == old["HostConfig"]["PortBindings"]
+                        and current["HostConfig"]["RestartPolicy"] == old["HostConfig"]["RestartPolicy"]
+                        and current["HostConfig"]["LogConfig"] == old["HostConfig"]["LogConfig"]
+                        and {(m["Source"], m["Destination"], m["RW"]) for m in current["Mounts"]} == {(m["Source"], m["Destination"], m["RW"]) for m in old["Mounts"]}
+                        and siblings() == prior
+                        and health()
+                    )
+
+                runtime = select(image)
+                compose("pull", "ramjet")
+                expected_image = json.loads(run("docker", "image", "inspect", image).stdout)[0]["Id"]
+                update = ("up", "-d", "--no-deps", "--force-recreate", "--pull", "never", "--no-build", "ramjet")
+                try:
+                    compose(*update)
+                    if not accepted(expected_image):
+                        raise RuntimeError("Ramjet runtime acceptance failed")
+                except BaseException:
+                    print("Ramjet release failed; restoring exact previous image", flush=True)
+                    runtime = select(rollback)
+                    compose(*update)
+                    if not accepted(old["Image"]):
+                        raise RuntimeError("Ramjet rollback acceptance failed") from None
+                    raise SystemExit("Ramjet prior runtime restored")
+                print("Ramjet immutable image and isolated service health accepted.")
+            PY
   # ssh_test:
   #     runs-on: ubuntu-latest
   #     steps:

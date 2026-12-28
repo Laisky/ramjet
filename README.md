@@ -169,3 +169,10 @@ of ramjet.settings.prd continue to work.
 Inject credentials at runtime from the secret manager; do not commit the JSON
 document or resolved environment values. In file mode the existing private
 module and precedence are unchanged.
+
+The existing Home CI deployment resolves only its Ramjet-specific credential
+manifest and derives a temporary, private target-only Compose model from the
+canonical VPS source. The immutable CI build digest is deployed only after
+current settings parity and rollback-image checks. Other services' env files
+are never resolved; a changed dependency or target model fails closed. A
+failed image/health acceptance restores the exact previous image.
