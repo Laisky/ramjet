@@ -39,7 +39,6 @@ jobs:
 
   build_hash:
     outputs:
-      image: ${{ steps.image.outputs.image }}
       digest: ${{ steps.publish.outputs.digest }}
     runs-on: ubuntu-latest
     steps:
@@ -61,11 +60,9 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Record immutable source image
-        id: image
         run: |
           short_sha="$(printf '%s' "$GITHUB_SHA" | cut -c1-7)"
           echo "SHORT_SHA=$short_sha" >> "$GITHUB_ENV"
-          echo "image=ppcelery/ramjet:$short_sha" >> "$GITHUB_OUTPUT"
 
       -
         name: Build and push hash label
@@ -95,7 +92,10 @@ jobs:
           script: |
             set -eu
             cd /home/laisky/repo/laisky/VPS
-            image='${{ needs.build_hash.outputs.image }}@${{ needs.build_hash.outputs.digest }}'
+            # Reconstruct the fixed repository/tag from this workflow's commit.
+            # GitHub can suppress a job output containing the registry username.
+            short_sha="$(printf '%s' '${{ github.sha }}' | cut -c1-7)"
+            image="ppcelery/ramjet:$short_sha@${{ needs.build_hash.outputs.digest }}"
             "$HOME/.local/bin/op" run --env-file=configs/home/ramjet-python/credentials.env -- ./scripts/vault-compose-env.py python3 - "$image" <<'PY'
             import json
             import os
