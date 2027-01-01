@@ -22,6 +22,22 @@ NEW_ID = "sha256:" + "d" * 64
 SETTINGS = {"synthetic": "dollar$literal"}
 REAL_RUN = subprocess.run
 
+TELEMETRY_SOURCE = {
+    "APP_TELEMETRY_OTLP_ENABLED": "${VPS_RESOLVED_HOME_RAMJET_TELEMETRY_ENABLED:-false}",
+    "APP_LOG_OTLP_ENDPOINT": "http://observability-ramjet:4320",
+    "APP_LOG_OTLP_ALLOW_PRIVATE_HTTP": "true",
+    "APP_LOG_OTLP_TOKEN": "${VPS_RESOLVED_HOME_RAMJET_TELEMETRY_TOKEN}",
+    "APP_LOG_OTLP_HOST": "home",
+    "APP_LOG_OTLP_ENV": "production",
+}
+TELEMETRY_DISABLED = {
+    **TELEMETRY_SOURCE,
+    "APP_TELEMETRY_OTLP_ENABLED": "false",
+    "APP_LOG_OTLP_TOKEN": "",
+}
+BRIDGE = {"driver": "bridge", "internal": True}
+NETWORK = "vps_ramjet-telemetry"
+
 
 class ScopedDeployTests(unittest.TestCase):
     def setUp(self):
@@ -97,6 +113,38 @@ class ScopedDeployTests(unittest.TestCase):
         }
         self.fail_new_health = False
         self.expected_model = None
+        self.expect_legacy_render = False
+        self.bridge_inspection = {
+            "Driver": "bridge",
+            "Internal": True,
+            "Labels": {
+                "com.docker.compose.project": "vps",
+                "com.docker.compose.network": "ramjet-telemetry",
+            },
+        }
+
+    def configure_telemetry(self, *, staged_runtime=False, source_enabled=False):
+        self.model["services"]["ramjet"].update(
+            {
+                "environment": copy.deepcopy(TELEMETRY_SOURCE),
+                "networks": {"default": {}, "ramjet-telemetry": {}},
+            }
+        )
+        self.model["services"]["observability-gateway"] = {
+            "image": "busybox",
+            "networks": {"ramjet-telemetry": {"aliases": ["observability-ramjet"]}},
+        }
+        self.model["networks"] = {"ramjet-telemetry": copy.deepcopy(BRIDGE)}
+        flag = self.root / "configs/home/ramjet-python/telemetry-enabled.conf"
+        flag.write_text(("true" if source_enabled else "false") + chr(10))
+        if staged_runtime:
+            self.baseline["NetworkSettings"]["Networks"][NETWORK] = {}
+            self.baseline["Config"]["Env"].extend(
+                f"{key}={value}" for key, value in TELEMETRY_DISABLED.items()
+            )
+        else:
+            self.expect_legacy_render = True
+        self.save_model()
 
     def save_model(self):
         (self.root / "compose/home.yml").write_text(yaml.safe_dump(self.model))
@@ -117,6 +165,9 @@ class ScopedDeployTests(unittest.TestCase):
             )
         if args[1:3] == ("ps", "-aq"):
             return subprocess.CompletedProcess(args, 0, b"target sibling", b"")
+        if args[1:3] == ("network", "inspect"):
+            self.assertEqual(args[3], NETWORK)
+            return self.result(args, [self.bridge_inspection])
         if args[1:3] == ("image", "inspect"):
             identifier = NEW_ID if args[3] == NEW else OLD_ID
             return self.result(args, [{"Id": identifier, "RepoDigests": [OLD]}])
@@ -137,9 +188,12 @@ class ScopedDeployTests(unittest.TestCase):
             self.assertEqual(real.returncode, 0, "native target Compose must resolve")
             model = json.loads(real.stdout)["services"]["ramjet"]
             if self.expected_model is not None:
-                self.assertEqual(
-                    {**model, "image": "ppcelery/ramjet:latest"}, self.expected_model
-                )
+                expected = copy.deepcopy(self.expected_model)
+                if self.expect_legacy_render:
+                    for key in TELEMETRY_DISABLED:
+                        del expected["environment"][key]
+                    expected["networks"] = {"default": None}
+                self.assertEqual({**model, "image": "ppcelery/ramjet:latest"}, expected)
             return real
         self.assertEqual(args[-1], "ramjet")
         if action == "up":
@@ -155,6 +209,8 @@ class ScopedDeployTests(unittest.TestCase):
             {
                 "VPS_RESOLVED_RAMJET_PYTHON_SETTINGS_JSON": json.dumps(SETTINGS),
                 "SYNTHETIC_OVERRIDE": "synthetic$$literal",
+                "VPS_RESOLVED_HOME_RAMJET_TELEMETRY_ENABLED": "false",
+                "VPS_RESOLVED_HOME_RAMJET_TELEMETRY_TOKEN": "",
             },
         ):
             # Old full-stack parsing demonstrably touches a missing unrelated env file.
@@ -196,6 +252,72 @@ class ScopedDeployTests(unittest.TestCase):
             self.execute()
         self.assertEqual(self.calls[-2:], [("config", OLD), ("up", OLD)])
         self.assertEqual(self.image, OLD_ID)
+
+    def test_staged_source_preserves_legacy_runtime_on_ordinary_image_release(self):
+        self.configure_telemetry()
+        self.execute()
+        self.assertEqual(self.calls, [("config", NEW), ("pull", NEW), ("up", NEW)])
+        self.assertEqual(self.image, NEW_ID)
+
+    def test_exact_disabled_bridge_preserved_on_ordinary_image_release(self):
+        self.configure_telemetry(staged_runtime=True)
+        self.execute()
+        self.assertEqual(self.calls, [("config", NEW), ("pull", NEW), ("up", NEW)])
+        self.assertEqual(self.image, NEW_ID)
+
+    def test_exact_disabled_bridge_preserved_on_image_release_and_rollback(self):
+        self.configure_telemetry(staged_runtime=True)
+        self.fail_new_health = True
+        with self.assertRaises(SystemExit):
+            self.execute()
+        self.assertEqual(self.calls[-2:], [("config", OLD), ("up", OLD)])
+        self.assertEqual(self.image, OLD_ID)
+
+    def test_enabled_canonical_source_requires_separate_release(self):
+        self.configure_telemetry(staged_runtime=True, source_enabled=True)
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.calls, [])
+
+    def test_enabled_or_partial_runtime_refused(self):
+        self.configure_telemetry(staged_runtime=True)
+        self.baseline["Config"]["Env"].remove("APP_TELEMETRY_OTLP_ENABLED=false")
+        self.baseline["Config"]["Env"].append("APP_TELEMETRY_OTLP_ENABLED=true")
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.calls, [])
+
+    def test_wrong_bridge_identity_or_external_network_refused(self):
+        self.configure_telemetry(staged_runtime=True)
+        self.bridge_inspection["Internal"] = False
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.calls, [])
+
+    def test_other_service_bridge_membership_refused(self):
+        self.configure_telemetry()
+        self.model["services"]["unrelated"]["networks"] = {"ramjet-telemetry": {}}
+        self.save_model()
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.calls, [])
+
+    def test_partial_disabled_runtime_without_required_network_refused(self):
+        self.configure_telemetry(staged_runtime=True)
+        self.baseline["NetworkSettings"]["Networks"].pop(NETWORK)
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.calls, [])
+
+    def test_wrong_alias_or_arbitrary_environment_refused(self):
+        self.configure_telemetry()
+        self.model["services"]["ramjet"]["environment"][
+            "APP_LOG_OTLP_ENDPOINT"
+        ] = "http://other:4320"
+        self.save_model()
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.calls, [])
 
     def test_workflow_resolves_only_target_manifest(self):
         self.assertIn("--env-file=configs/home/ramjet-python/credentials.env", SCRIPT)
