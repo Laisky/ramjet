@@ -96,6 +96,8 @@ jobs:
             # GitHub can suppress a job output containing the registry username.
             short_sha="$(printf '%s' '${{ github.sha }}' | cut -c1-7)"
             image="ppcelery/ramjet:$short_sha@${{ needs.build_hash.outputs.digest }}"
+            # Ordinary image release never resolves the optional telemetry credential.
+            unset VPS_HOME_RAMJET_TELEMETRY_ENABLED VPS_OP_HOME_RAMJET_TELEMETRY_TOKEN
             "$HOME/.local/bin/op" run --env-file=configs/home/ramjet-python/credentials.env -- ./scripts/vault-compose-env.py python3 - "$image" <<'PY'
             import json
             import os
@@ -136,20 +138,76 @@ jobs:
                     for item in records if item["Name"] != "/vps-ramjet-1"
                 }
 
-            def target_model():
-                # Read only public Compose YAML. Never resolve unrelated env_file entries.
+            telemetry_source = {
+                "APP_TELEMETRY_OTLP_ENABLED": "${VPS_RESOLVED_HOME_RAMJET_TELEMETRY_ENABLED:-false}",
+                "APP_LOG_OTLP_ENDPOINT": "http://observability-ramjet:4320",
+                "APP_LOG_OTLP_ALLOW_PRIVATE_HTTP": "true",
+                "APP_LOG_OTLP_TOKEN": "${VPS_RESOLVED_HOME_RAMJET_TELEMETRY_TOKEN}",
+                "APP_LOG_OTLP_HOST": "home",
+                "APP_LOG_OTLP_ENV": "production",
+            }
+            telemetry_disabled = {
+                **telemetry_source,
+                "APP_TELEMETRY_OTLP_ENABLED": "false",
+                "APP_LOG_OTLP_TOKEN": "",
+            }
+            bridge = {"driver": "bridge", "internal": True}
+            service_networks = {"default": {}, "ramjet-telemetry": {}}
+            legacy_networks = {"vps_default"}
+            staged_networks = {"vps_default", "vps_ramjet-telemetry"}
+
+            def target_model(old):
+                # Only read public canonical model and its nonsecret flag.
+                # Image publication must not provision or activate telemetry.
                 document = yaml.safe_load((root / "compose/home.yml").read_text())
                 service = document["services"]["ramjet"]
+                allowed = {"image", "restart", "deploy", "ports", "logging", "volumes", "env_file", "command"}
                 if (
                     service.get("image") != "ppcelery/ramjet:latest"
                     or service.get("env_file") != ["./configs/home/ramjet-python/runtime.env"]
-                    or set(service) - {"image", "restart", "deploy", "ports", "logging", "volumes", "env_file", "command"}
-                    or document.get("networks", {}).get("default")
+                    or set(service) - (allowed | {"environment", "networks"})
+                    or "default" in document.get("networks", {})
                     or document.get("include")
                     or any(not isinstance(mount, str) or not mount.startswith("/") for mount in service.get("volumes", []))
                 ):
                     raise RuntimeError("Ramjet target model changed; requalify scoped deployment")
-                return service
+
+                previous_networks = set(old["NetworkSettings"]["Networks"])
+                previous_env = env(old)
+                present = set(telemetry_disabled) & set(previous_env)
+                has_telemetry = bool({"environment", "networks"} & set(service))
+                if not has_telemetry:
+                    require(previous_networks == legacy_networks and not present)
+                    return service, {}
+
+                # Recognize precisely the default-disabled extension from VPS #83.
+                # Even a partially changed or enabled source is not safe here.
+                require(service.get("environment") == telemetry_source)
+                require(service.get("networks") == service_networks)
+                require(document.get("networks", {}).get("ramjet-telemetry") == bridge)
+                require({
+                    name for name, model in document["services"].items()
+                    if "ramjet-telemetry" in (model.get("networks") or {})
+                } == {"ramjet", "observability-gateway"})
+                require(document["services"]["observability-gateway"]["networks"]["ramjet-telemetry"]
+                        == {"aliases": ["observability-ramjet"]})
+                flag = root / "configs/home/ramjet-python/telemetry-enabled.conf"
+                require(flag.read_text() == "false" + chr(10))
+
+                if previous_networks == legacy_networks:
+                    # Source may be staged ahead of runtime. Keep ordinary
+                    # disabled live topology; do not create the bridge by image release.
+                    require(not present)
+                    return {key: value for key, value in service.items() if key in allowed}, {}
+
+                require(previous_networks == staged_networks)
+                require(present == set(telemetry_disabled))
+                require(all(previous_env[key] == value for key, value in telemetry_disabled.items()))
+                network = json.loads(run("docker", "network", "inspect", "vps_ramjet-telemetry").stdout)[0]
+                require(network["Driver"] == "bridge" and network["Internal"] is True)
+                require(network["Labels"]["com.docker.compose.project"] == "vps")
+                require(network["Labels"]["com.docker.compose.network"] == "ramjet-telemetry")
+                return {**service, "environment": telemetry_disabled}, {"ramjet-telemetry": bridge}
 
             def health():
                 for _ in range(30):
@@ -180,17 +238,25 @@ jobs:
 
             with tempfile.TemporaryDirectory(prefix="ramjet-deploy-") as directory:
                 template = Path(directory) / "compose.yml"
-                model = target_model()
+                model, networks = target_model(old)
                 def compose(*args, required=True):
                     return run("docker", "compose", "-p", "vps", "--project-directory", str(root), "--env-file", "/dev/null", "-f", str(template), *args, required=required)
 
                 def select(ref):
-                    template.write_text(yaml.safe_dump({"services": {"ramjet": {**model, "image": ref}}}))
+                    selected = {"services": {"ramjet": {**model, "image": ref}}}
+                    if networks:
+                        selected["networks"] = networks
+                    template.write_text(yaml.safe_dump(selected))
                     template.chmod(0o600)
                     resolved = json.loads(compose("config", "--format", "json").stdout)
                     require(set(resolved["services"]) == {"ramjet"})
-                    require(set(resolved["networks"]) == {"default"})
+                    require(set(resolved["networks"]) == {"default"} | set(networks))
                     require(resolved["networks"]["default"]["name"] == "vps_default")
+                    if networks:
+                        resolved_bridge = resolved["networks"]["ramjet-telemetry"]
+                        require(resolved_bridge["name"] == "vps_ramjet-telemetry")
+                        require(resolved_bridge["driver"] == "bridge" and resolved_bridge["internal"] is True)
+                        require(resolved["services"]["ramjet"]["networks"] == service_networks)
                     # Compose config doubles dollar signs in its serialized output.
                     runtime = {key: value.replace("$$", "$") for key, value in resolved["services"]["ramjet"]["environment"].items()}
                     require(json.loads(runtime.pop("RAMJET_SETTINGS_JSON")) == expected_settings)
