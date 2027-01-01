@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import requests
 
 _PRIVATE_ALIAS = "observability-edge:4319"
+_PRIVATE_ALIASES = frozenset((_PRIVATE_ALIAS, "observability-ramjet:4320"))
 _PRIVATE_NETWORKS = tuple(
     ipaddress.IPv4Network(value)
     for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
@@ -70,7 +71,7 @@ class PrivateOTLPConfig:
         if allow not in ("", "false", "true"):
             raise ValueError("invalid private OTLP HTTP opt-in")
         private = (
-            url.scheme == "http" and url.netloc == _PRIVATE_ALIAS and allow == "true"
+            url.scheme == "http" and url.netloc in _PRIVATE_ALIASES and allow == "true"
         )
         if url.scheme != "https" and not private:
             raise ValueError("application OTLP requires HTTPS or exact private alias")
@@ -104,11 +105,14 @@ class PrivateOTLPConfig:
         )
 
 
-def private_ipv4():
+def private_ipv4(alias=_PRIVATE_ALIAS):
     """Validate a single RFC1918 answer and pass its literal directly to HTTP."""
     try:
+        if alias not in _PRIVATE_ALIASES:
+            raise ValueError("unexpected private alias")
+        host, port = alias.rsplit(":", 1)
         infos = socket.getaddrinfo(
-            "observability-edge", 4319, socket.AF_UNSPEC, socket.SOCK_STREAM
+            host, int(port), socket.AF_UNSPEC, socket.SOCK_STREAM
         )
         addresses = {ipaddress.ip_address(info[4][0]) for info in infos}
         if len(addresses) != 1:
@@ -152,9 +156,11 @@ class PrivateOTLPSession(requests.Session):
             }
         )
         if self.config.private_http:
-            address = private_ipv4()
-            request.url = f"http://{address}:4319{self.path}"
-            request.headers["Host"] = _PRIVATE_ALIAS
+            alias = urlsplit(self.config.origin).netloc
+            address = private_ipv4(alias)
+            port = alias.rsplit(":", 1)[1]
+            request.url = f"http://{address}:{port}{self.path}"
+            request.headers["Host"] = alias
         kwargs["allow_redirects"] = False
         kwargs["proxies"] = {}
         kwargs["cert"] = None

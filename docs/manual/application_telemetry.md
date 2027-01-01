@@ -16,7 +16,7 @@ literal credentials in Git.
 | Environment variable | Meaning |
 | --- | --- |
 | APP_TELEMETRY_OTLP_ENABLED | Exactly true enables all three safe request signals; default false |
-| APP_LOG_OTLP_ENDPOINT | Shared HTTPS base URL (optional /v1/logs) or the exact private same-host alias http://observability-edge:4319 |
+| APP_LOG_OTLP_ENDPOINT | Shared HTTPS base URL (optional /v1/logs) or an exact private same-host alias http://observability-edge:4319 or http://observability-ramjet:4320 |
 | APP_LOG_OTLP_ALLOW_PRIVATE_HTTP | Explicit true permits only the isolated private alias; default false |
 | APP_LOG_OTLP_TOKEN_FILE | Read-only file containing an existing bearer value, bounded to 4096 bytes |
 | APP_LOG_OTLP_TOKEN | Alternative to the token file, never both |
@@ -24,7 +24,7 @@ literal credentials in Git.
 | APP_LOG_OTLP_HOST | Fixed host identity, e.g. home |
 | APP_LOG_OTLP_ENV | Fixed environment identity, e.g. production |
 
-The private HTTP transport requires exactly one unique RFC1918 IPv4 result
+The Home-specific alias is accepted only with the existing explicit telemetry and private HTTP opt-ins. The private HTTP transport requires exactly one unique RFC1918 IPv4 result
 for the same-host collector alias and sends to that validated literal without
 a second DNS lookup. Use only an isolated Docker network with the existing
 authenticated gateway; do not publish a new unauthenticated host port or
